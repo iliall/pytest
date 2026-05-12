@@ -16,6 +16,7 @@ from typing import Any
 from typing import Final
 from typing import NoReturn
 from typing import TYPE_CHECKING
+import warnings
 
 import py
 
@@ -36,6 +37,28 @@ LEGACY_PATH = py.path. local
 def legacy_path(path: str | os.PathLike[str]) -> LEGACY_PATH:
     """Internal wrapper to prepare lazy proxies for legacy_path instances"""
     return LEGACY_PATH(path)
+
+# ----------------------------------------------------------------------
+# Compatibility shim: ``deprecated`` decorator
+# ----------------------------------------------------------------------
+def deprecated(func: Callable[..., Any]) -> Callable[..., Any]:
+    """
+    Simple deprecated decorator used by older pytest code.
+
+    When the wrapped function is called, a ``DeprecationWarning`` is emitted.
+    The warning is emitted each call (mirroring historic behavior) but can be
+    filtered by the test suite as needed.
+    """
+    @functools.wraps(func)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        warnings.warn(
+            f"Call to deprecated function {func.__name__}.",
+            category=DeprecationWarning,
+            stacklevel=2,
+        )
+        return func(*args, **kwargs)
+
+    return wrapper
 
 
 # fmt: off
