@@ -698,7 +698,10 @@ class RaisesExc(AbstractRaises[BaseExcT_co_default]):
         if not self.matches(exc_val):
             if self._just_propagate:
                 return False
-            raise AssertionError(self._fail_reason)
+            # Raise an AssertionError with the original exception set as its cause.
+            # This ensures that the failure report shows the correct direct cause
+            # relationship instead of using the implicit __context__ chaining.
+            raise AssertionError(self._fail_reason) from exc_val
 
         # Cast to narrow the exception type now that it's verified....
         # even though the TypeGuard in self.matches should be narrowing
