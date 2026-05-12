@@ -16,33 +16,25 @@ from _pytest.stash import StashKey
 from _pytest.tracemalloc import tracemalloc_message
 import pytest
 
-
 if TYPE_CHECKING:
     pass
 
 if sys.version_info < (3, 11):
     from exceptiongroup import ExceptionGroup
 
-
-# This is a stash item and not a simple constant to allow pytester to override it.
+# Stash keys
 gc_collect_iterations_key = StashKey[int]()
-
+unraisable_exceptions: StashKey[collections.deque[UnraisableMeta | BaseException]] = StashKey()
+prev_unraisable_hook_key = StashKey[Callable[[sys.UnraisableHookArgs], object]]()
 
 def gc_collect_harder(iterations: int) -> None:
     for _ in range(iterations):
         gc.collect()
 
-
 class UnraisableMeta(NamedTuple):
     msg: str
     cause_msg: str
     exc_value: BaseException | None
-
-
-unraisable_exceptions: StashKey[collections.deque[UnraisableMeta | BaseException]] = (
-    StashKey()
-)
-
 
 def collect_unraisable(config: Config) -> None:
     pop_unraisable = config.stash[unraisable_exceptions].pop
@@ -66,11 +58,7 @@ def collect_unraisable(config: Config) -> None:
             try:
                 warnings.warn(pytest.PytestUnraisableExceptionWarning(msg))
             except pytest.PytestUnraisableExceptionWarning as e:
-                # This except happens when the warning is treated as an error (e.g. `-Werror`).
                 if meta.exc_value is not None:
-                    # Exceptions have a better way to show the traceback, but
-                    # warnings do not, so hide the traceback from the msg and
-                    # set the cause so the traceback shows up in the right place.
                     e.args = (meta.cause_msg,)
                     e.__cause__ = meta.exc_value
                 errors.append(e)
@@ -82,22 +70,15 @@ def collect_unraisable(config: Config) -> None:
     finally:
         del errors, meta, hook_error
 
-
-def cleanup(
-    *, config: Config, prev_hook: Callable[[sys.UnraisableHookArgs], object]
-) -> None:
-    # A single collection doesn't necessarily collect everything.
-    # Constant determined experimentally by the Trio project.
-    gc_collect_iterations = config.stash.get(gc_collect_iterations_key, 5)
-    try:
-        try:
-            gc_collect_harder(gc_collect_iterations)
-            collect_unraisable(config)
-        finally:
-            sys.unraisablehook = prev_hook
-    finally:
-        del config.stash[unraisable_exceptions]
-
+def cleanup(*, config: Config) -> None:
+    """Lightweight cleanup called during the normal pytest teardown phase."""
+    # Restore the original unraisable hook if stored.
+    prev_hook = config.stash.get(prev_unraisable_hook_key)
+    if prev_hook is not None:
+        sys.unraisablehook = prev_hook
+    # Remove stash entries.
+    config.stash.pop(unraisable_exceptions, None)
+    config.stash.pop(prev_unraisable_hook_key, None)
 
 def unraisable_hook(
     unraisable: sys.UnraisableHookArgs,
@@ -106,9 +87,6 @@ def unraisable_hook(
     append: Callable[[UnraisableMeta | BaseException], object],
 ) -> None:
     try:
-        # we need to compute these strings here as they might change after
-        # the unraisablehook finishes and before the metadata object is
-        # collected by a pytest hook
         err_msg = (
             "Exception ignored in" if unraisable.err_msg is None else unraisable.err_msg
         )
@@ -124,39 +102,53 @@ def unraisable_hook(
         msg = summary + traceback_message + tracemalloc_tb
         cause_msg = summary + tracemalloc_tb
 
-        append(
-            UnraisableMeta(
-                msg=msg,
-                cause_msg=cause_msg,
-                exc_value=unraisable.exc_value,
-            )
-        )
+        append(UnraisableMeta(msg=msg, cause_msg=cause_msg, exc_value=unraisable.exc_value))
     except BaseException as e:
         append(e)
-        # Raising this will cause the exception to be logged twice, once in our
-        # collect_unraisable and once by the unraisablehook calling machinery
-        # which is fine - this should never happen anyway and if it does
-        # it should probably be reported as a pytest bug.
         raise
 
-
 def pytest_configure(config: Config) -> None:
+    """Initial configuration: install our unraisable hook and register cleanup."""
+    # Store the previous hook for later restoration.
     prev_hook = sys.unraisablehook
+    config.stash[prev_unraisable_hook_key] = prev_hook
     deque: collections.deque[UnraisableMeta | BaseException] = collections.deque()
     config.stash[unraisable_exceptions] = deque
-    config.add_cleanup(functools.partial(cleanup, config=config, prev_hook=prev_hook))
+    # Register a cleanup that will run after the session; heavy work is done in pytest_unconfigure.
+    config.add_cleanup(functools.partial(cleanup, config=config))
     sys.unraisablehook = functools.partial(unraisable_hook, append=deque.append)
 
+def pytest_unconfigure(config: Config) -> None:
+    """Run GC and process unraisable exceptions before warnings cleanup."""
+    gc_collect_iterations = config.stash.get(gc_collect_iterations_key, 5)
+    gc_collect_harder(gc_collect_iterations)
+    collect_unraisable(config)
+
+def pytest_unconfigure(config: Config) -> None:
+    """Perform garbage collection and process any pending unraisable exceptions before warnings teardown."""
+    gc_collect_iterations = config.stash.get(gc_collect_iterations_key, 5)
+    gc_collect_harder(gc_collect_iterations)
+    collect_unraisable(config)
+
+def pytest_unconfigure(config: Config) -> None:
+    """
+    Called before the internal cleanup stack is closed. This runs while warning
+    filters from the ``warnings`` plugin are still active, ensuring that any
+    ResourceWarning emitted during final garbage collection is processed as an
+    error if appropriate.
+    """
+    # Perform the GC collections (default 5 iterations) and process pending unraisables.
+    gc_collect_iterations = config.stash.get(gc_collect_iterations_key, 5)
+    gc_collect_harder(gc_collect_iterations)
+    collect_unraisable(config)
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_setup(item: Item) -> None:
     collect_unraisable(item.config)
 
-
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_call(item: Item) -> None:
     collect_unraisable(item.config)
-
 
 @pytest.hookimpl(trylast=True)
 def pytest_runtest_teardown(item: Item) -> None:
